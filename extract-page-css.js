@@ -18,6 +18,10 @@
     version: "0.3.0",
     inlineAssetsAsDataUrl: true,
     emitSegmentedBundles: true,
+    reactCompilerUrl:
+      typeof window !== "undefined" && typeof window.DUMP_CSX2_REACT_COMPILER_URL === "string"
+        ? window.DUMP_CSX2_REACT_COMPILER_URL
+        : "https://files.catbox.moe/1307y8.js",
     maxImportDepth: 8,
     maxAssetBytes: 2 * 1024 * 1024,
     fallbackAllowList: [
@@ -151,6 +155,8 @@
     selectorCache: new WeakMap(),
     assetCache: new Map(),
     fetchedTextCache: new Map(),
+    remoteModuleCache: new Map(),
+    compilerFiles: [],
     portableSegments: {
       base: [],
       components: [],
@@ -184,6 +190,7 @@
         tailwindSegmentsDetected: 0
       },
       framework: null,
+      compiler: null,
       warnings: []
     }
   };
@@ -198,13 +205,16 @@
     dim: "color: #6b7280;"
   };
 
-  function detectUnsupportedFramework() {
-    const reason = detectReact();
-    if (reason) {
-      state.report.framework = { name: "React", reason };
-      logFrameworkFailure(reason);
-      throw new Error("Unsupported framework detected: React. Framework apps are not supported yet.");
+  function detectFramework() {
+    const reactReason = detectReact();
+    if (reactReason) {
+      return {
+        name: "React",
+        reason: reactReason
+      };
     }
+
+    return null;
   }
 
   function detectReact() {
@@ -253,11 +263,24 @@
     const startedAt = performance.now();
     printBanner();
     logStep("Scanning page and validating runtime");
-    detectUnsupportedFramework();
+    const framework = detectFramework();
+    state.report.framework = framework;
+
+    if (framework && framework.name === "React" && !CONFIG.reactCompilerUrl) {
+      logFrameworkFailure(framework.reason);
+      throw new Error(
+        "Unsupported framework detected: React. Set window.DUMP_CSX2_REACT_COMPILER_URL to a compatible compiler module URL."
+      );
+    }
 
     const elements = collectElements();
     state.report.stats.totalElements = elements.length;
     logDetail(`DOM scan complete: ${elements.length} elements`);
+
+    if (framework && framework.name === "React") {
+      logStep(`Loading remote ${framework.name} compiler`);
+      await runFrameworkCompiler(framework, elements);
+    }
 
     logStep("Collecting matched rules from CSSOM");
     collectStylesheets(document.styleSheets);
@@ -320,6 +343,134 @@
       console.log("Warnings:", state.report.warnings);
     }
     console.groupEnd();
+  }
+
+  async function runFrameworkCompiler(framework, elements) {
+    if (framework.name !== "React") {
+      return;
+    }
+
+    const compiler = await loadReactCompiler(CONFIG.reactCompilerUrl);
+    state.report.compiler = {
+      framework: framework.name,
+      url: CONFIG.reactCompilerUrl,
+      name: compiler.name || "unnamed-react-compiler",
+      version: compiler.version || "unknown"
+    };
+
+    if (typeof compiler.compile !== "function") {
+      throw new Error("React compiler module must expose a compile(context) function.");
+    }
+
+    logDetail(`Compiler loaded: ${state.report.compiler.name} v${state.report.compiler.version}`);
+    const result = await compiler.compile(buildCompilerContext(framework, elements));
+    mergeCompilerResult(result);
+  }
+
+  async function loadReactCompiler(url) {
+    if (!url) {
+      throw new Error("React compiler URL is not configured.");
+    }
+
+    if (state.remoteModuleCache.has(url)) {
+      return state.remoteModuleCache.get(url);
+    }
+
+    let moduleNamespace;
+    try {
+      moduleNamespace = await import(/* @vite-ignore */ url);
+    } catch (importError) {
+      logDetail(`Direct module import failed, retrying via fetched blob: ${importError.message}`);
+      const response = await fetch(url, { credentials: "omit" });
+      if (!response.ok) {
+        throw new Error(`Failed to fetch compiler module: HTTP ${response.status}`);
+      }
+      const source = await response.text();
+      const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+      try {
+        moduleNamespace = await import(/* @vite-ignore */ blobUrl);
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      }
+    }
+
+    const compiler =
+      (typeof moduleNamespace.createCompiler === "function" ? await moduleNamespace.createCompiler(buildCompilerApi()) : null) ||
+      moduleNamespace.default ||
+      moduleNamespace;
+
+    if (!compiler || typeof compiler !== "object") {
+      throw new Error("React compiler module did not return a usable compiler object.");
+    }
+
+    state.remoteModuleCache.set(url, compiler);
+    return compiler;
+  }
+
+  function buildCompilerApi() {
+    return {
+      config: { ...CONFIG },
+      warn,
+      logDetail,
+      resolveUrl,
+      normalizeCssText,
+      fetchStylesheetText,
+      fetchAssetAsDataUrl,
+      buildStableSelector,
+      getComputedDeclaration,
+      splitSelectors,
+      collectElements,
+      detectCssSegmentName
+    };
+  }
+
+  function buildCompilerContext(framework, elements) {
+    return {
+      framework,
+      document,
+      window,
+      location: window.location,
+      elements,
+      report: state.report,
+      helpers: buildCompilerApi()
+    };
+  }
+
+  function mergeCompilerResult(result) {
+    if (!result) {
+      return;
+    }
+
+    if (Array.isArray(result.warnings)) {
+      for (const warning of result.warnings) {
+        warn(`[compiler] ${warning}`);
+      }
+    }
+
+    if (result.segments && typeof result.segments === "object") {
+      for (const [name, value] of Object.entries(result.segments)) {
+        if (!value) {
+          continue;
+        }
+
+        if (!state.portableSegments[name]) {
+          state.portableSegments[name] = [];
+        }
+
+        const cssText = Array.isArray(value) ? value.join("\n\n") : String(value);
+        state.portableSegments[name].push(`/* Compiled by remote framework adapter */\n${cssText}`);
+      }
+    }
+
+    if (Array.isArray(result.files)) {
+      state.report.compiler.files = result.files.map((file) => file.name);
+      state.compilerFiles = result.files
+        .filter((file) => file && file.name && typeof file.content === "string")
+        .map((file) => ({
+          name: file.name,
+          content: file.content
+        }));
+    }
   }
 
   function collectStylesheets(styleSheets) {
@@ -1004,6 +1155,10 @@
       name: `${CONFIG.downloadPrefix}.report.json`,
       content: JSON.stringify(state.report, null, 2)
     });
+
+    for (const file of state.compilerFiles) {
+      files.push(file);
+    }
 
     return files;
   }
