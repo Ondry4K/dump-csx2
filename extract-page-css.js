@@ -15,7 +15,7 @@
     includeFontFaces: true,
     downloadPrefix: "dump-csx2",
     toolName: "dump-csx2",
-    version: "0.3.0",
+    version: "0.3.2",
     inlineAssetsAsDataUrl: true,
     emitSegmentedBundles: true,
     reactCompilerUrl:
@@ -278,7 +278,7 @@
     logDetail(`DOM scan complete: ${elements.length} elements`);
 
     if (framework && framework.name === "React") {
-      logStep(`Loading remote ${framework.name} compiler`);
+      logStep(`Loading ${framework.name} compiler`);
       await runFrameworkCompiler(framework, elements);
     }
 
@@ -354,6 +354,7 @@
     state.report.compiler = {
       framework: framework.name,
       url: CONFIG.reactCompilerUrl,
+      source: compiler.__dumpCsx2Source || "remote",
       name: compiler.name || "unnamed-react-compiler",
       version: compiler.version || "unknown"
     };
@@ -368,32 +369,56 @@
   }
 
   async function loadReactCompiler(url) {
-    if (!url) {
-      throw new Error("React compiler URL is not configured.");
+    const cacheKey = url || "__builtin__";
+    if (state.remoteModuleCache.has(cacheKey)) {
+      return state.remoteModuleCache.get(cacheKey);
     }
 
-    if (state.remoteModuleCache.has(url)) {
-      return state.remoteModuleCache.get(url);
-    }
+    if (url) {
+      let moduleNamespace;
+      let lastError = null;
 
-    let moduleNamespace;
-    try {
-      moduleNamespace = await import(/* @vite-ignore */ url);
-    } catch (importError) {
-      logDetail(`Direct module import failed, retrying via fetched blob: ${importError.message}`);
-      const response = await fetch(url, { credentials: "omit" });
-      if (!response.ok) {
-        throw new Error(`Failed to fetch compiler module: HTTP ${response.status}`);
-      }
-      const source = await response.text();
-      const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
       try {
-        moduleNamespace = await import(/* @vite-ignore */ blobUrl);
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        moduleNamespace = await import(/* @vite-ignore */ url);
+      } catch (importError) {
+        lastError = importError;
+        logDetail(`Direct module import failed, retrying via fetched blob: ${importError.message}`);
+        try {
+          const response = await fetch(url, { credentials: "omit" });
+          if (!response.ok) {
+            throw new Error(`Failed to fetch compiler module: HTTP ${response.status}`);
+          }
+          const source = await response.text();
+          const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+          try {
+            moduleNamespace = await import(/* @vite-ignore */ blobUrl);
+          } finally {
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+          }
+        } catch (fetchImportError) {
+          lastError = fetchImportError;
+        }
       }
+
+      if (moduleNamespace) {
+        const compiler = await instantiateReactCompiler(moduleNamespace);
+        compiler.__dumpCsx2Source = "remote";
+        state.remoteModuleCache.set(cacheKey, compiler);
+        return compiler;
+      }
+
+      warn(
+        `React compiler remote load failed${url ? ` (${url})` : ""}. Falling back to embedded compiler. ${lastError ? lastError.message : ""}`.trim()
+      );
     }
 
+    const compiler = await BUILTIN_REACT_COMPILER_FACTORY.createCompiler(buildCompilerApi());
+    compiler.__dumpCsx2Source = "embedded";
+    state.remoteModuleCache.set(cacheKey, compiler);
+    return compiler;
+  }
+
+  async function instantiateReactCompiler(moduleNamespace) {
     const compiler =
       (typeof moduleNamespace.createCompiler === "function" ? await moduleNamespace.createCompiler(buildCompilerApi()) : null) ||
       moduleNamespace.default ||
@@ -402,8 +427,6 @@
     if (!compiler || typeof compiler !== "object") {
       throw new Error("React compiler module did not return a usable compiler object.");
     }
-
-    state.remoteModuleCache.set(url, compiler);
     return compiler;
   }
 
@@ -1223,6 +1246,844 @@
     }
     return "text/plain";
   }
+
+  const BUILTIN_REACT_COMPILER_FACTORY = (() => {
+    const VERSION = "0.9.0";
+    const MAX_SELECTOR_DEPTH = 5;
+    const MAX_CLASS_PARTS = 3;
+    const IGNORED_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "META", "LINK"]);
+    const STYLE_PROPS = [
+      "display",
+      "position",
+      "top",
+      "right",
+      "bottom",
+      "left",
+      "z-index",
+      "overflow",
+      "overflow-x",
+      "overflow-y",
+      "visibility",
+      "opacity",
+      "box-sizing",
+      "width",
+      "min-width",
+      "max-width",
+      "height",
+      "min-height",
+      "max-height",
+      "margin",
+      "margin-top",
+      "margin-right",
+      "margin-bottom",
+      "margin-left",
+      "padding",
+      "padding-top",
+      "padding-right",
+      "padding-bottom",
+      "padding-left",
+      "border",
+      "border-top",
+      "border-right",
+      "border-bottom",
+      "border-left",
+      "border-radius",
+      "outline",
+      "outline-offset",
+      "background",
+      "background-color",
+      "background-image",
+      "background-position",
+      "background-size",
+      "background-repeat",
+      "color",
+      "font",
+      "font-family",
+      "font-size",
+      "font-style",
+      "font-weight",
+      "line-height",
+      "letter-spacing",
+      "text-align",
+      "text-decoration",
+      "text-transform",
+      "white-space",
+      "word-break",
+      "overflow-wrap",
+      "vertical-align",
+      "list-style",
+      "flex",
+      "flex-direction",
+      "flex-wrap",
+      "justify-content",
+      "align-items",
+      "align-content",
+      "align-self",
+      "gap",
+      "grid-template-columns",
+      "grid-template-rows",
+      "grid-column",
+      "grid-row",
+      "place-items",
+      "place-content",
+      "transform",
+      "transform-origin",
+      "transition",
+      "transition-property",
+      "transition-duration",
+      "transition-delay",
+      "transition-timing-function",
+      "animation",
+      "animation-name",
+      "animation-duration",
+      "animation-delay",
+      "animation-timing-function",
+      "filter",
+      "backdrop-filter",
+      "cursor",
+      "pointer-events",
+      "user-select"
+    ];
+
+    async function createCompiler(api) {
+      return {
+        name: "dump-csx2-react-compiler",
+        version: VERSION,
+        async compile(context) {
+          const warnings = [];
+          const diagnostics = {
+            rootsFound: 0,
+            scopedElements: 0,
+            harvestedRules: 0,
+            reconstructedRules: 0,
+            pseudoRules: 0,
+            assetsInlined: 0,
+            groupedSelectors: 0
+          };
+
+          const root = findReactRoot(context.document);
+          if (!root) {
+            warnings.push("No explicit React root found. Using document.body as compiler scope.");
+          }
+
+          const scopeRoot = root || context.document.body || context.document.documentElement;
+          diagnostics.rootsFound = root ? 1 : 0;
+          const elements = collectScopedElements(scopeRoot);
+          diagnostics.scopedElements = elements.length;
+
+          const ownership = buildOwnershipIndex(elements);
+          const harvested = await harvestScopedCss(context, api, scopeRoot, ownership, warnings);
+          diagnostics.harvestedRules = harvested.harvestedCount;
+          diagnostics.assetsInlined += harvested.assetsInlined;
+
+          const reconstructed = reconstructVanillaCss(elements, scopeRoot);
+          diagnostics.reconstructedRules = reconstructed.rules.length;
+          diagnostics.pseudoRules = reconstructed.pseudoRuleCount;
+          diagnostics.groupedSelectors = reconstructed.groupedSelectors;
+
+          const mergedSegments = {
+            theme: compactJoin([harvested.theme, reconstructed.theme]),
+            base: compactJoin([harvested.base, reconstructed.base]),
+            components: compactJoin([harvested.components, reconstructed.components]),
+            utilities: compactJoin([harvested.utilities, reconstructed.utilities]),
+            other: compactJoin([harvested.other, reconstructed.other])
+          };
+
+          const compiledCss = buildCompiledCss(mergedSegments, scopeRoot);
+          const report = {
+            compiler: "dump-csx2-react-compiler",
+            version: VERSION,
+            framework: context.framework,
+            diagnostics,
+            warnings
+          };
+
+          return {
+            warnings,
+            segments: mergedSegments,
+            files: [
+              {
+                name: "dump-csx2.react.css",
+                content: compiledCss
+              },
+              {
+                name: "dump-csx2.react.report.json",
+                content: JSON.stringify(report, null, 2)
+              }
+            ]
+          };
+        }
+      };
+
+      async function harvestScopedCss(context, apiRef, scopeRoot, ownership, warnings) {
+        const segments = {
+          theme: [],
+          base: [],
+          components: [],
+          utilities: [],
+          other: []
+        };
+        let harvestedCount = 0;
+        let assetsInlined = 0;
+
+        for (const styleElement of Array.from(context.document.querySelectorAll("style"))) {
+          const cssText = styleElement.textContent || "";
+          if (!cssText.trim()) {
+            continue;
+          }
+
+          const normalized = await apiRef.normalizeCssText(cssText, context.document.baseURI, 0);
+          const filtered = filterCssToScope(normalized, scopeRoot, ownership, warnings);
+          harvestedCount += filtered.count;
+          if (filtered.css) {
+            segments[apiRef.detectCssSegmentName(filtered.css, "[react-inline-style]")].push(
+              `/* React scoped inline stylesheet */\n${filtered.css}`
+            );
+          }
+        }
+
+        for (const link of Array.from(context.document.querySelectorAll('link[rel~="stylesheet"][href]'))) {
+          const href = link.href;
+          if (!href) {
+            continue;
+          }
+
+          const text = await apiRef.fetchStylesheetText(href);
+          if (!text) {
+            continue;
+          }
+
+          const normalized = await apiRef.normalizeCssText(text, href, 0);
+          const filtered = filterCssToScope(normalized, scopeRoot, ownership, warnings);
+          harvestedCount += filtered.count;
+          assetsInlined += countDataUrls(filtered.css);
+          if (filtered.css) {
+            segments[apiRef.detectCssSegmentName(filtered.css, href)].push(`/* React scoped source: ${href} */\n${filtered.css}`);
+          }
+        }
+
+        return {
+          harvestedCount,
+          assetsInlined,
+          theme: compactJoin(segments.theme),
+          base: compactJoin(segments.base),
+          components: compactJoin(segments.components),
+          utilities: compactJoin(segments.utilities),
+          other: compactJoin(segments.other)
+        };
+      }
+
+      function reconstructVanillaCss(elements, scopeRoot) {
+        const grouped = new Map();
+        const pseudoRules = [];
+        let pseudoRuleCount = 0;
+
+        for (const element of elements) {
+          const selector = buildPortableSelector(element, scopeRoot);
+          if (!selector) {
+            continue;
+          }
+
+          const declaration = collectStyleDeclaration(element, null);
+          if (declaration) {
+            const signature = `${selector}\n${declaration}`;
+            grouped.set(signature, `${selector} {\n${declaration}\n}`);
+          }
+
+          for (const pseudo of ["::before", "::after"]) {
+            const pseudoDeclaration = collectStyleDeclaration(element, pseudo);
+            if (!pseudoDeclaration) {
+              continue;
+            }
+            pseudoRules.push(`${selector}${pseudo} {\n${pseudoDeclaration}\n}`);
+            pseudoRuleCount += 1;
+          }
+        }
+
+        const clustered = clusterRepeatedPatterns(elements, scopeRoot);
+        const componentRules = Array.from(grouped.values());
+        for (const cluster of clustered) {
+          componentRules.push(cluster.rule);
+        }
+
+        return {
+          theme: buildThemeBlock(scopeRoot),
+          base: "",
+          components: [
+            "/* React compiler reconstructed component rules */",
+            componentRules.join("\n\n"),
+            pseudoRules.join("\n\n")
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+          utilities: "",
+          other: "",
+          rules: componentRules,
+          pseudoRuleCount,
+          groupedSelectors: clustered.length
+        };
+
+        function collectStyleDeclaration(element, pseudo) {
+          const style = getSafeComputedStyle(element, pseudo);
+          if (!style) {
+            return "";
+          }
+
+          const lines = [];
+          for (const property of STYLE_PROPS) {
+            const value = style.getPropertyValue(property);
+            if (!shouldKeepValue(property, value, pseudo)) {
+              continue;
+            }
+            lines.push(`  ${property}: ${value};`);
+          }
+
+          if (pseudo) {
+            const content = style.getPropertyValue("content");
+            if (content && content !== "none" && content !== '""') {
+              lines.push(`  content: ${content};`);
+            }
+          }
+
+          return dedupeLines(lines).join("\n");
+        }
+      }
+    }
+
+    function findReactRoot(doc) {
+      const explicit = doc.querySelector("[data-reactroot], [data-reactid]");
+      if (explicit) {
+        return explicit;
+      }
+
+      const candidates = Array.from(doc.querySelectorAll("body, body *"));
+      for (const node of candidates) {
+        if (Object.prototype.hasOwnProperty.call(node, "_reactRootContainer") && node._reactRootContainer) {
+          return node;
+        }
+
+        const keys = Object.keys(node);
+        if (keys.some((key) => key.startsWith("__reactFiber$"))) {
+          return node;
+        }
+      }
+
+      return null;
+    }
+
+    function collectScopedElements(scopeRoot) {
+      const elements = [];
+      if (!scopeRoot) {
+        return elements;
+      }
+
+      const doc = scopeRoot.ownerDocument || document;
+      const walker = doc.createTreeWalker(scopeRoot, NodeFilter.SHOW_ELEMENT);
+      let node = walker.currentNode;
+      while (node) {
+        if (!IGNORED_TAGS.has(node.tagName)) {
+          elements.push(node);
+        }
+        node = walker.nextNode();
+      }
+      return elements;
+    }
+
+    function buildOwnershipIndex(elements) {
+      const classNames = new Set();
+      const tags = new Set();
+      const ids = new Set();
+
+      for (const element of elements) {
+        tags.add(element.tagName.toLowerCase());
+        if (element.id) {
+          ids.add(element.id);
+        }
+        for (const className of Array.from(element.classList)) {
+          classNames.add(className);
+        }
+      }
+
+      return { classNames, tags, ids };
+    }
+
+    function filterCssToScope(cssText, scopeRoot, ownership, warnings) {
+      let sheet;
+      try {
+        sheet = parseCssText(cssText);
+      } catch (error) {
+        warnings.push(`Could not parse stylesheet text for React scoping: ${error.message}`);
+        return {
+          css: "",
+          count: 0
+        };
+      }
+
+      const output = [];
+      let count = 0;
+      for (const rule of Array.from(sheet.cssRules)) {
+        const scopedText = filterRule(rule, scopeRoot, ownership, warnings);
+        if (!scopedText) {
+          continue;
+        }
+        output.push(scopedText);
+        count += 1;
+      }
+
+      return {
+        css: output.join("\n\n"),
+        count
+      };
+    }
+
+    function parseCssText(cssText) {
+      if (typeof CSSStyleSheet !== "undefined") {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(cssText);
+        return sheet;
+      }
+
+      const style = document.createElement("style");
+      style.textContent = cssText;
+      document.head.appendChild(style);
+      const sheet = style.sheet;
+      style.remove();
+      if (!sheet) {
+        throw new Error("Could not create stylesheet parser.");
+      }
+      return sheet;
+    }
+
+    function filterRule(rule, scopeRoot, ownership) {
+      if (rule.type === CSSRule.STYLE_RULE) {
+        const selectors = splitScopedSelectors(rule.selectorText);
+        const kept = selectors.filter((selector) => selectorBelongsToScope(selector, scopeRoot, ownership));
+        if (!kept.length) {
+          return "";
+        }
+        return `${kept.join(", ")} { ${rule.style.cssText} }`;
+      }
+
+      if (rule.type === CSSRule.MEDIA_RULE || rule.type === CSSRule.SUPPORTS_RULE) {
+        const inner = Array.from(rule.cssRules)
+          .map((childRule) => filterRule(childRule, scopeRoot, ownership))
+          .filter(Boolean)
+          .join("\n\n");
+        if (!inner) {
+          return "";
+        }
+        const prefix = rule.type === CSSRule.MEDIA_RULE ? `@media ${rule.conditionText}` : `@supports ${rule.conditionText}`;
+        return `${prefix} {\n${indent(inner)}\n}`;
+      }
+
+      if (rule.type === CSSRule.FONT_FACE_RULE || rule.type === CSSRule.KEYFRAMES_RULE) {
+        return rule.cssText;
+      }
+
+      if (typeof CSSRule.LAYER_BLOCK_RULE !== "undefined" && rule.type === CSSRule.LAYER_BLOCK_RULE) {
+        const inner = Array.from(rule.cssRules)
+          .map((childRule) => filterRule(childRule, scopeRoot, ownership))
+          .filter(Boolean)
+          .join("\n\n");
+        if (!inner) {
+          return "";
+        }
+        const label = rule.name ? `@layer ${rule.name}` : "@layer";
+        return `${label} {\n${indent(inner)}\n}`;
+      }
+
+      return "";
+    }
+
+    function selectorBelongsToScope(selector, scopeRoot, ownership) {
+      try {
+        const baseSelector = selector.replace(/::?[a-zA-Z-]+(\([^)]*\))?/g, "").trim() || "*";
+        const matches = Array.from(scopeRoot.querySelectorAll(baseSelector));
+        if (matches.length) {
+          return true;
+        }
+      } catch (error) {
+        return fastOwnershipMatch(selector, ownership);
+      }
+
+      return fastOwnershipMatch(selector, ownership);
+    }
+
+    function fastOwnershipMatch(selector, ownership) {
+      const idMatches = selector.match(/#([a-zA-Z0-9_-]+)/g) || [];
+      if (idMatches.some((id) => ownership.ids.has(id.slice(1)))) {
+        return true;
+      }
+
+      const classMatches = selector.match(/\.([a-zA-Z0-9_\\:-]+)/g) || [];
+      if (
+        classMatches.some((token) => {
+          const normalized = token.slice(1).replace(/\\/g, "");
+          return ownership.classNames.has(normalized);
+        })
+      ) {
+        return true;
+      }
+
+      const tagMatch = selector.match(/(^|[\s>+~])([a-z][a-z0-9-]*)/i);
+      return !!(tagMatch && ownership.tags.has(tagMatch[2].toLowerCase()));
+    }
+
+    function clusterRepeatedPatterns(elements, scopeRoot) {
+      const groups = new Map();
+
+      for (const element of elements) {
+        if (!element.classList.length || element.children.length > 20) {
+          continue;
+        }
+
+        const key = [
+          element.tagName.toLowerCase(),
+          normalizedClassToken(element),
+          element.parentElement ? element.parentElement.tagName.toLowerCase() : "root"
+        ].join("|");
+
+        if (!groups.has(key)) {
+          groups.set(key, []);
+        }
+        groups.get(key).push(element);
+      }
+
+      const clustered = [];
+      for (const instances of groups.values()) {
+        if (instances.length < 3) {
+          continue;
+        }
+
+        const selector = buildGroupSelector(instances[0], scopeRoot);
+        const declaration = intersectComputedDeclarations(instances);
+        if (!selector || !declaration) {
+          continue;
+        }
+
+        clustered.push({
+          selector,
+          rule: `${selector} {\n${declaration}\n}`
+        });
+      }
+
+      return clustered;
+    }
+
+    function intersectComputedDeclarations(elements) {
+      const maps = elements.slice(0, 6).map((element) => declarationMapForElement(element));
+      if (!maps.length) {
+        return "";
+      }
+
+      const common = [];
+      for (const [property, value] of maps[0]) {
+        if (maps.every((map) => map.get(property) === value)) {
+          common.push(`  ${property}: ${value};`);
+        }
+      }
+
+      return common.length >= 5 ? common.join("\n") : "";
+    }
+
+    function declarationMapForElement(element) {
+      const style = getSafeComputedStyle(element, null);
+      const map = new Map();
+      if (!style) {
+        return map;
+      }
+
+      for (const property of STYLE_PROPS) {
+        const value = style.getPropertyValue(property);
+        if (shouldKeepValue(property, value, null)) {
+          map.set(property, value);
+        }
+      }
+
+      return map;
+    }
+
+    function buildThemeBlock(scopeRoot) {
+      const rootStyle = getSafeComputedStyle(scopeRoot || document.documentElement, null);
+      if (!rootStyle) {
+        return "";
+      }
+
+      const variables = [];
+      for (let index = 0; index < rootStyle.length; index += 1) {
+        const property = rootStyle[index];
+        if (!property || !property.startsWith("--")) {
+          continue;
+        }
+        const value = rootStyle.getPropertyValue(property).trim();
+        if (!value) {
+          continue;
+        }
+        variables.push(`  ${property}: ${value};`);
+      }
+
+      if (!variables.length) {
+        return "";
+      }
+
+      return [":root {", ...variables, "}"].join("\n");
+    }
+
+    function buildCompiledCss(segments, scopeRoot) {
+      const header = [
+        "/* dump-csx2 React compiler output */",
+        "/* Reconstructed from runtime DOM, CSSOM, and fetched stylesheet sources. */",
+        `/* Scope root: ${describeNode(scopeRoot)} */`
+      ].join("\n");
+
+      return [
+        header,
+        segmentBlock("Theme", segments.theme),
+        segmentBlock("Base", segments.base),
+        segmentBlock("Components", segments.components),
+        segmentBlock("Utilities", segments.utilities),
+        segmentBlock("Other", segments.other)
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    }
+
+    function segmentBlock(label, content) {
+      if (!content) {
+        return "";
+      }
+      return `/* ===== ${label} ===== */\n\n${content}`;
+    }
+
+    function buildPortableSelector(element, scopeRoot) {
+      if (!element || element === scopeRoot) {
+        return describeNode(scopeRoot);
+      }
+
+      const exactSemantic = buildSemanticSelector(element, scopeRoot);
+      if (exactSemantic) {
+        return exactSemantic;
+      }
+
+      return buildStructuralSelector(element, scopeRoot);
+    }
+
+    function buildSemanticSelector(element, scopeRoot) {
+      if (element.id && isSafeIdentifier(element.id)) {
+        return `#${escapeIdentifier(element.id)}`;
+      }
+
+      const parts = [];
+      let current = element;
+      let depth = 0;
+      while (current && current !== scopeRoot && depth < MAX_SELECTOR_DEPTH) {
+        let part = current.tagName.toLowerCase();
+        const classNames = Array.from(current.classList).filter(isUsefulClassName).slice(0, MAX_CLASS_PARTS);
+        if (classNames.length) {
+          part += classNames.map((name) => `.${escapeIdentifier(name)}`).join("");
+        } else {
+          const index = nthOfType(current);
+          if (index > 1) {
+            part += `:nth-of-type(${index})`;
+          }
+        }
+
+        parts.unshift(part);
+        current = current.parentElement;
+        depth += 1;
+      }
+
+      if (!parts.length) {
+        return "";
+      }
+
+      const prefix = current === scopeRoot ? describeNode(scopeRoot) : "";
+      return [prefix, parts.join(" > ")].filter(Boolean).join(" > ");
+    }
+
+    function buildStructuralSelector(element, scopeRoot) {
+      const parts = [];
+      let current = element;
+      let depth = 0;
+      while (current && current !== scopeRoot && depth < MAX_SELECTOR_DEPTH) {
+        let part = current.tagName.toLowerCase();
+        const index = nthOfType(current);
+        if (index > 1) {
+          part += `:nth-of-type(${index})`;
+        }
+        parts.unshift(part);
+        current = current.parentElement;
+        depth += 1;
+      }
+
+      return [describeNode(scopeRoot), parts.join(" > ")].filter(Boolean).join(" > ");
+    }
+
+    function buildGroupSelector(element, scopeRoot) {
+      const classNames = Array.from(element.classList).filter(isUsefulClassName).slice(0, MAX_CLASS_PARTS);
+      if (classNames.length) {
+        return [describeNode(scopeRoot), `${element.tagName.toLowerCase()}${classNames.map((name) => `.${escapeIdentifier(name)}`).join("")}`]
+          .filter(Boolean)
+          .join(" ");
+      }
+      return buildStructuralSelector(element, scopeRoot);
+    }
+
+    function describeNode(node) {
+      if (!node) {
+        return "body";
+      }
+      if (node.id && isSafeIdentifier(node.id)) {
+        return `#${escapeIdentifier(node.id)}`;
+      }
+
+      const semanticClasses = Array.from(node.classList || []).filter(isUsefulClassName).slice(0, 2);
+      if (semanticClasses.length) {
+        return `${node.tagName.toLowerCase()}${semanticClasses.map((name) => `.${escapeIdentifier(name)}`).join("")}`;
+      }
+
+      return node.tagName ? node.tagName.toLowerCase() : "body";
+    }
+
+    function normalizedClassToken(element) {
+      return Array.from(element.classList)
+        .map((name) => normalizeClassName(name))
+        .filter(Boolean)
+        .sort()
+        .join(".");
+    }
+
+    function normalizeClassName(name) {
+      if (!name) {
+        return "";
+      }
+      if (isUsefulClassName(name)) {
+        return name;
+      }
+      return name.replace(/[a-f0-9]{6,}/gi, "[hash]").replace(/\d{2,}/g, "[n]");
+    }
+
+    function isUsefulClassName(name) {
+      if (!name) {
+        return false;
+      }
+      if (!isSafeIdentifier(name)) {
+        return false;
+      }
+      if (/^(css|jsx)-[a-z0-9]+$/i.test(name)) {
+        return false;
+      }
+      if (/^[a-z]+__[a-z0-9_-]+--[a-z0-9_-]+$/i.test(name)) {
+        return true;
+      }
+      if (/[A-Z]/.test(name) || /[a-z]/.test(name)) {
+        return true;
+      }
+      return false;
+    }
+
+    function isSafeIdentifier(value) {
+      return /^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(value);
+    }
+
+    function escapeIdentifier(value) {
+      if (typeof CSS !== "undefined" && CSS.escape) {
+        return CSS.escape(value);
+      }
+      return value.replace(/([^a-zA-Z0-9_-])/g, "\\$1");
+    }
+
+    function nthOfType(element) {
+      let count = 1;
+      let sibling = element;
+      while ((sibling = sibling.previousElementSibling)) {
+        if (sibling.tagName === element.tagName) {
+          count += 1;
+        }
+      }
+      return count;
+    }
+
+    function getSafeComputedStyle(element, pseudo) {
+      try {
+        return getComputedStyle(element, pseudo);
+      } catch (error) {
+        return null;
+      }
+    }
+
+    function shouldKeepValue(property, value, pseudo) {
+      if (!value) {
+        return false;
+      }
+      if (value === "initial" || value === "normal" || value === "auto") {
+        return false;
+      }
+      if (value === "none") {
+        return pseudo ? property === "content" : false;
+      }
+      if (property === "animation-name" && value === "none") {
+        return false;
+      }
+      if (property === "transition-property" && value === "all") {
+        return false;
+      }
+      return true;
+    }
+
+    function dedupeLines(lines) {
+      return Array.from(new Set(lines));
+    }
+
+    function splitScopedSelectors(selectorText) {
+      if (!selectorText) {
+        return [];
+      }
+
+      const selectors = [];
+      let current = "";
+      let depth = 0;
+      for (const char of selectorText) {
+        if (char === "(" || char === "[") {
+          depth += 1;
+        } else if (char === ")" || char === "]") {
+          depth = Math.max(0, depth - 1);
+        }
+
+        if (char === "," && depth === 0) {
+          if (current.trim()) {
+            selectors.push(current.trim());
+          }
+          current = "";
+        } else {
+          current += char;
+        }
+      }
+
+      if (current.trim()) {
+        selectors.push(current.trim());
+      }
+
+      return selectors;
+    }
+
+    function indent(text) {
+      return text
+        .split("\n")
+        .map((line) => `  ${line}`)
+        .join("\n");
+    }
+
+    function compactJoin(parts) {
+      return parts.filter(Boolean).join("\n\n");
+    }
+
+    function countDataUrls(cssText) {
+      return (cssText.match(/url\("data:/g) || []).length;
+    }
+
+    return { createCompiler };
+  })();
 
   function warn(message) {
     state.report.warnings.push(message);
